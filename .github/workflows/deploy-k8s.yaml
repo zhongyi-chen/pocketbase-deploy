@@ -1,0 +1,181 @@
+name: Deploy PocketBase instance
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: GitHub Environment that stores the target deployment variables and secrets.
+        required: true
+        default: production
+        type: environment
+      chart_version:
+        description: Helm chart version to deploy. Leave empty to use the environment variable CHART_VERSION.
+        required: false
+        type: string
+      image_tag:
+        description: Docker image tag to deploy. Leave empty to use the environment variable IMAGE_TAG.
+        required: false
+        type: string
+
+env:
+  REGISTRY: ghcr.io
+  CHART_NAME: pocketbase-instance
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: pocketbase-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Mask deployment values
+        shell: bash
+        run: |
+          set +x
+          for value in \
+            "${{ vars.RELEASE_NAME }}" \
+            "${{ vars.K8S_NAMESPACE }}" \
+            "${{ secrets.PB_HOST }}" \
+            "${{ vars.IMAGE_REPOSITORY }}" \
+            "${{ vars.CHART_REF }}" \
+            "${{ vars.CHART_VERSION }}" \
+            "${{ vars.IMAGE_TAG }}" \
+            "${{ secrets.KUBECONFIG_B64 }}" \
+            "${{ secrets.GHCR_READ_TOKEN }}" \
+            "${{ secrets.GHCR_USERNAME }}"; do
+            if [ -n "$value" ]; then
+              echo "::add-mask::$value"
+            fi
+          done
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Deploy with Helm
+        shell: bash
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          RELEASE_NAME: ${{ vars.RELEASE_NAME }}
+          K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+          PB_HOST: ${{ secrets.PB_HOST }}
+          INGRESS_CLASS: ${{ vars.INGRESS_CLASS }}
+          STORAGE_CLASS: ${{ vars.STORAGE_CLASS }}
+          STORAGE_SIZE: ${{ vars.STORAGE_SIZE }}
+          IMAGE_REPOSITORY: ${{ vars.IMAGE_REPOSITORY }}
+          IMAGE_TAG_INPUT: ${{ inputs.image_tag }}
+          IMAGE_TAG_VAR: ${{ vars.IMAGE_TAG }}
+          CHART_REF: ${{ vars.CHART_REF }}
+          CHART_VERSION_INPUT: ${{ inputs.chart_version }}
+          CHART_VERSION_VAR: ${{ vars.CHART_VERSION }}
+          HELM_TIMEOUT: ${{ vars.HELM_TIMEOUT }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          if [ -z "${KUBECONFIG_B64}" ]; then
+            echo "KUBECONFIG_B64 secret is required." >&2
+            exit 1
+          fi
+          if [ -z "${RELEASE_NAME}" ]; then
+            echo "RELEASE_NAME environment variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${K8S_NAMESPACE}" ]; then
+            echo "K8S_NAMESPACE environment variable is required." >&2
+            exit 1
+          fi
+          if [ -z "${PB_HOST}" ]; then
+            echo "PB_HOST environment secret is required." >&2
+            exit 1
+          fi
+
+          WORK_DIR="${RUNNER_TEMP}/pocketbase-deploy"
+          mkdir -p "${WORK_DIR}"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          export KUBECONFIG="${WORK_DIR}/kubeconfig"
+          printf '%s' "${KUBECONFIG_B64}" | base64 -d > "${KUBECONFIG}"
+          chmod 600 "${KUBECONFIG}"
+
+          CHART_VERSION="${CHART_VERSION_INPUT:-${CHART_VERSION_VAR:-}}"
+          IMAGE_TAG="${IMAGE_TAG_INPUT:-${IMAGE_TAG_VAR:-${CHART_VERSION}}}"
+          CHART_REF="${CHART_REF:-oci://${REGISTRY}/${OWNER}/${CHART_NAME}}"
+          IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-${REGISTRY}/${REPOSITORY}}"
+          INGRESS_CLASS="${INGRESS_CLASS:-nginx}"
+          STORAGE_SIZE="${STORAGE_SIZE:-1Gi}"
+          HELM_TIMEOUT="${HELM_TIMEOUT:-5m}"
+
+          if [ -z "${CHART_VERSION}" ]; then
+            echo "Set CHART_VERSION as a GitHub Environment variable or pass chart_version when dispatching the workflow." >&2
+            exit 1
+          fi
+          if [ -z "${IMAGE_TAG}" ]; then
+            echo "Set IMAGE_TAG as a GitHub Environment variable or pass image_tag when dispatching the workflow." >&2
+            exit 1
+          fi
+
+          echo "${GITHUB_TOKEN}" | helm registry login "${REGISTRY}" --username "${GITHUB_ACTOR}" --password-stdin >/dev/null
+
+          kubectl get namespace "${K8S_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${K8S_NAMESPACE}" >/dev/null
+
+          IMAGE_PULL_SECRET_BLOCK=""
+          if [ -n "${GHCR_READ_TOKEN}" ]; then
+            GHCR_USERNAME="${GHCR_USERNAME:-${GITHUB_ACTOR}}"
+            kubectl create secret docker-registry ghcr-pull \
+              --namespace "${K8S_NAMESPACE}" \
+              --docker-server="${REGISTRY}" \
+              --docker-username="${GHCR_USERNAME}" \
+              --docker-password="${GHCR_READ_TOKEN}" \
+              --dry-run=client \
+              -o yaml | kubectl apply -f - >/dev/null
+
+            IMAGE_PULL_SECRET_BLOCK=$'imagePullSecrets:\n  - name: ghcr-pull'
+          fi
+
+          VALUES_FILE="${WORK_DIR}/values.yaml"
+          cat > "${VALUES_FILE}" <<YAML
+          image:
+            repository: "${IMAGE_REPOSITORY}"
+            tag: "${IMAGE_TAG}"
+
+          ingress:
+            enabled: true
+            className: "${INGRESS_CLASS}"
+            hosts:
+              - host: "${PB_HOST}"
+                paths:
+                  - path: /
+                    pathType: Prefix
+
+          persistence:
+            size: ${STORAGE_SIZE}
+            storageClass: "${STORAGE_CLASS}"
+
+          ${IMAGE_PULL_SECRET_BLOCK}
+          YAML
+
+          helm upgrade --install "${RELEASE_NAME}" "${CHART_REF}" \
+            --version "${CHART_VERSION}" \
+            --namespace "${K8S_NAMESPACE}" \
+            --create-namespace \
+            --atomic \
+            --timeout "${HELM_TIMEOUT}" \
+            -f "${VALUES_FILE}"
+
+          kubectl rollout status deployment \
+            --selector "app.kubernetes.io/instance=${RELEASE_NAME}" \
+            --namespace "${K8S_NAMESPACE}" \
+            --timeout "${HELM_TIMEOUT}"

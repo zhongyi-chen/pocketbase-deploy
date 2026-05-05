@@ -1,0 +1,50 @@
+name: Package and publish Helm chart
+
+on:
+  push:
+    branches:
+      - main
+      - staging
+      - develop
+    tags:
+      - "v*"
+  pull_request:
+
+env:
+  REGISTRY: ghcr.io
+  CHART_NAME: pocketbase-instance
+
+jobs:
+  helm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Helm lint
+        run: helm lint .
+
+      - name: Extract chart metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.CHART_NAME }}
+          tags: |
+            type=ref,prefix=0.0.0-,event=branch
+            type=ref,prefix=0.0.0-,event=pr
+            type=semver,pattern={{version}}
+
+      - name: Log in to GHCR Helm registry
+        if: github.event_name != 'pull_request'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ${{ env.REGISTRY }} --username "${{ github.actor }}" --password-stdin
+
+      - name: Package Helm chart
+        run: helm package . --version "${{ steps.meta.outputs.version }}" --app-version "${{ steps.meta.outputs.version }}"
+
+      - name: Publish Helm chart
+        if: github.event_name != 'pull_request'
+        run: helm push "${{ env.CHART_NAME }}-${{ steps.meta.outputs.version }}.tgz" "oci://${{ env.REGISTRY }}/${{ github.repository_owner }}"
