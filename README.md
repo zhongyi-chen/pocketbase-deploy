@@ -133,7 +133,7 @@ RELEASE_NAME=pb-client-a
 K8S_NAMESPACE=pocketbase
 CHART_VERSION=0.0.0-main
 IMAGE_TAG=0.0.0-main
-INGRESS_CLASS=nginx
+INGRESS_CLASS=traefik
 STORAGE_SIZE=1Gi
 STORAGE_CLASS=
 HELM_TIMEOUT=5m
@@ -215,7 +215,7 @@ image:
 
 ingress:
   enabled: true
-  className: nginx
+  className: traefik
   hosts:
     - host: client-a.example.com
       paths:
